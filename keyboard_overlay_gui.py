@@ -1428,6 +1428,15 @@ class KeyboardMonitor(threading.Thread):
             self.keyboard_port_numbers = tuple(keyboard.device.port_numbers) if hasattr(keyboard.device, 'port_numbers') else None
         except:
             self.keyboard_port_numbers = None
+        # Serial is the reliable identity across reconnects: port numbers change
+        # when the device re-enumerates on a different hub port (e.g. the MX's
+        # cable getting jostled), and with two keyboards sharing the same
+        # VID:PID (fc32:0287) a bus-only fallback could silently grab the wrong
+        # physical keyboard.
+        try:
+            self.keyboard_serial = _device_serial(keyboard.device)
+        except Exception:
+            self.keyboard_serial = None
 
         # Create signal for thread-safe interactive mode communication
         self.interactive_signal = InteractiveSignal()
@@ -1501,17 +1510,28 @@ class KeyboardMonitor(threading.Thread):
             print("No VIA-capable keyboards found")
             return False
 
-        # Find matching keyboard by VID/PID, bus, and port numbers
+        # Find matching keyboard by VID/PID, preferring serial since it's
+        # stable across the device re-enumerating on a different USB port
+        # (bus/port numbers are not, and two keyboards can share the same
+        # VID:PID - see keyboard_serial above).
         matching = []
         for d in devices:
             if d.idVendor != self.keyboard_vid or d.idProduct != self.keyboard_pid:
                 continue
 
-            # Match by bus number
+            if self.keyboard_serial:
+                try:
+                    if _device_serial(d) == self.keyboard_serial:
+                        matching.append(d)
+                        break  # Found our specific keyboard
+                except Exception:
+                    pass
+                continue
+
+            # No serial to go on - fall back to the old bus/port matching
             if d.bus != self.keyboard_bus:
                 continue
 
-            # If we have port numbers, also match by port numbers
             if self.keyboard_port_numbers:
                 try:
                     device_ports = tuple(d.port_numbers) if hasattr(d, 'port_numbers') else None
@@ -1526,7 +1546,9 @@ class KeyboardMonitor(threading.Thread):
                 break
 
         if not matching:
-            if self.keyboard_port_numbers:
+            if self.keyboard_serial:
+                print(f"Keyboard {self.keyboard_name} with serial {self.keyboard_serial} not found")
+            elif self.keyboard_port_numbers:
                 print(f"Keyboard {self.keyboard_name} on bus {self.keyboard_bus} ports {self.keyboard_port_numbers} not found")
             else:
                 print(f"Keyboard {self.keyboard_name} on bus {self.keyboard_bus} not found")
