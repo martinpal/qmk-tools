@@ -61,19 +61,27 @@ def main():
 
                     message = data.decode('utf-8').strip()
                     if message:
-                        # Parse message: "layer_name:layer_color"
-                        parts = message.split(':', 1)
-                        if len(parts) == 2:
+                        # Parse message: "keyboard_id:layer_name:layer_color"
+                        # (older callers sending just "layer_name:layer_color"
+                        # are tagged with a fixed "legacy" id so they still work)
+                        parts = message.split(':', 2)
+                        if len(parts) == 3:
+                            keyboard_id, layer_name, layer_color = parts
+                        elif len(parts) == 2:
+                            keyboard_id = 'legacy'
                             layer_name, layer_color = parts
+                        else:
+                            keyboard_id = None
+                        if keyboard_id is not None:
                             try:
-                                proxy.SetLayer(layer_name, layer_color)
+                                proxy.SetLayer(keyboard_id, layer_name, layer_color)
                             except dbus.exceptions.DBusException as e:
                                 # Extension was reloaded, try to reconnect
                                 print(f"D-Bus error: {e}, attempting to reconnect...")
                                 proxy = setup_dbus()
                                 if proxy:
                                     try:
-                                        proxy.SetLayer(layer_name, layer_color)
+                                        proxy.SetLayer(keyboard_id, layer_name, layer_color)
                                         print("Reconnected successfully")
                                     except Exception as e2:
                                         print(f"Reconnection failed: {e2}")

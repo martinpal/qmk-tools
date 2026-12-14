@@ -87,11 +87,16 @@ class ReconnectSignal(QObject):
 
 
 class GnomeIndicatorBridge:
-    """Bridge to update GNOME Shell extension via D-Bus or Unix socket"""
+    """Bridge to update GNOME Shell extension via D-Bus or Unix socket.
+
+    indicator_id distinguishes this overlay instance's label from any other
+    running instance's (e.g. "choc" vs "mx") - the extension keeps one
+    top-bar label per id, since two keyboards can't share a single label."""
 
     SOCKET_PATH = '/tmp/qmk-dbus-bridge.sock'
 
-    def __init__(self):
+    def __init__(self, indicator_id: str = 'kb'):
+        self.indicator_id = indicator_id
         self.sock = None
         self.use_socket = False
         self.proxy = None
@@ -113,7 +118,13 @@ class GnomeIndicatorBridge:
             try:
                 import dbus
                 bus = dbus.SessionBus()
-                obj = bus.get_object('com.qmk.LayerIndicator', '/com/qmk/LayerIndicator')
+                # introspect=False: dbus-python's automatic introspection on
+                # get_object() has been observed to return a stale cached
+                # signature for this interface after the GNOME extension is
+                # reloaded (confirmed independently via busctl, which shows
+                # the correct live signature) - skip it, we already know the
+                # interface, and call methods directly instead.
+                obj = bus.get_object('com.qmk.LayerIndicator', '/com/qmk/LayerIndicator', introspect=False)
                 self.proxy = dbus.Interface(obj, 'com.qmk.LayerIndicator')
                 print("GNOME indicator bridge: Connected via D-Bus")
             except Exception as e:
@@ -134,7 +145,7 @@ class GnomeIndicatorBridge:
 
             # Send via Unix socket
             try:
-                message = f"{layer_name}:{layer_color}\n"
+                message = f"{self.indicator_id}:{layer_name}:{layer_color}\n"
                 self.sock.sendall(message.encode('utf-8'))
             except (BrokenPipeError, OSError, ConnectionResetError) as e:
                 # Connection lost, try to reconnect once
@@ -146,7 +157,7 @@ class GnomeIndicatorBridge:
                 try:
                     self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     self.sock.connect(self.SOCKET_PATH)
-                    message = f"{layer_name}:{layer_color}\n"
+                    message = f"{self.indicator_id}:{layer_name}:{layer_color}\n"
                     self.sock.sendall(message.encode('utf-8'))
                     print(f"GNOME indicator: Reconnected")
                 except Exception as e2:
@@ -155,7 +166,7 @@ class GnomeIndicatorBridge:
         elif self.proxy:
             # Send via D-Bus
             try:
-                self.proxy.SetLayer(layer_name, layer_color)
+                self.proxy.SetLayer(self.indicator_id, layer_name, layer_color)
             except Exception as e:
                 print(f"GNOME indicator: D-Bus error - {e}")
 
@@ -1891,6 +1902,8 @@ def apply_config_defaults(parser, config: dict):
         parser.set_defaults(y=overlay['y'])
     if 'keyboard' in overlay:
         parser.set_defaults(keyboard=str(overlay['keyboard']))
+    if 'indicator_id' in overlay:
+        parser.set_defaults(indicator_id=str(overlay['indicator_id']))
 
     # --- boblight ---
     boblight = config.get('boblight', {}) or {}
@@ -1975,6 +1988,14 @@ def apply_config_defaults(parser, config: dict):
         parser.set_defaults(mqtt_password=mqtt_password)
 
 
+def _device_serial(device) -> str:
+    """Read a USB device's serial number string, or '' if unreadable."""
+    try:
+        return via.usb.util.get_string(device, device.iSerialNumber) or ''
+    except Exception:
+        return ''
+
+
 def main():
     """Main function"""
     import argparse
@@ -2001,7 +2022,7 @@ def main():
     parser = argparse.ArgumentParser(description="QMK Keyboard Overlay GUI")
     parser.add_argument('--config', type=str, default='config.yaml',
                         help='Path to YAML config file (default: config.yaml)')
-    parser.add_argument('--keyboard', type=str, help='Keyboard selection: INDEX or VID:PID (e.g., 1 or FEED:6060)')
+    parser.add_argument('--keyboard', type=str, help='Keyboard selection: INDEX, VID:PID, or serial:SERIAL (e.g., 1, FEED:6060, or serial:11230001050204180000000000000000). Prefer serial: when multiple keyboards share the same VID:PID - positional index is not stable across restarts/reboots in that case.')
     parser.add_argument('--x', type=int, default=0, help='X position of window (default: 0)')
     parser.add_argument('--y', type=int, default=0, help='Y position of window (default: 0)')
 
@@ -2037,6 +2058,7 @@ def main():
     parser.add_argument('--mqtt-password', type=str, default=os.environ.get('MQTT_PASSWORD'), help='MQTT broker password (default: MQTT_PASSWORD env var)')
     parser.add_argument('--mqtt-device-id', type=str, default='keyboard1', help='Device id used in MQTT topics, e.g. qmk/<device-id>/layer (default: keyboard1)')
 
+    parser.add_argument('--indicator-id', type=str, default='kb', help='Id for this instance\'s GNOME top-bar layer label, distinguishing it from any other running overlay instance (e.g. "choc", "mx"). Default: kb')
     parser.add_argument('--no-api', action='store_true', help='Do not start the local HTTP API (sleep/wake the keyboard)')
     parser.add_argument('--api-port', type=int, default=keyboard_api.DEFAULT_PORT, help=f'Port of the local HTTP API on 127.0.0.1 (default: {keyboard_api.DEFAULT_PORT})')
 
@@ -2050,9 +2072,12 @@ def main():
     selected_keyboard_index = None
     selected_keyboard_vid = None
     selected_keyboard_pid = None
+    selected_keyboard_serial = None
 
     if args.keyboard:
-        if ':' in args.keyboard:
+        if args.keyboard.lower().startswith('serial:'):
+            selected_keyboard_serial = args.keyboard.split(':', 1)[1].strip()
+        elif ':' in args.keyboard:
             vid_str, pid_str = args.keyboard.split(':')
             selected_keyboard_vid = int(vid_str, 16)
             selected_keyboard_pid = int(pid_str, 16)
@@ -2086,6 +2111,12 @@ def main():
             print(f"Error: Invalid keyboard index {selected_keyboard_index}")
             return 1
         devices = [devices[selected_keyboard_index - 1]]
+    elif selected_keyboard_serial is not None:
+        matching = [d for d in devices if _device_serial(d) == selected_keyboard_serial]
+        if not matching:
+            print(f"Error: No keyboard found with serial {selected_keyboard_serial}")
+            return 1
+        devices = matching
     elif selected_keyboard_vid is not None and selected_keyboard_pid is not None:
         matching = [d for d in devices if d.idVendor == selected_keyboard_vid and d.idProduct == selected_keyboard_pid]
         if not matching:
@@ -2139,7 +2170,7 @@ def main():
     overlay.show()
 
     # Setup GNOME Shell indicator bridge if available
-    gnome_bridge = GnomeIndicatorBridge()
+    gnome_bridge = GnomeIndicatorBridge(args.indicator_id)
     overlay.gnome_bridge = gnome_bridge
 
     # Setup boblight integration if enabled

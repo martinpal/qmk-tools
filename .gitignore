@@ -31,6 +31,8 @@ ENV/
 
 # Local configuration (contains secrets like tokens - do not commit)
 config.yaml
+config-mx.yaml
 
 # Key usage heatmap data (privacy sensitive)
 heatmap_data/
+heatmap_data_mx/
